@@ -75,6 +75,26 @@ IF(DEFINED RAVE)
 	AUX_SOURCE_DIRECTORY( ./GFRave/src  library_sources )
 ENDIF()
 
+# ---- optional CATIMA backend for multiple scattering / straggling -------------------------
+# genfit's own models are a Highland MSC parameterisation and a Bethe-Bloch/Urban straggling,
+# both of which are poor for SLOW HEAVY IONS: Highland is a fit to relativistic light particles,
+# and genfit applies no energy loss whatsoever below beta*gamma = 0.05 (KE = 3.5 MeV for a
+# triton) unless a dE/dx curve is loaded. CATIMA supplies da2dx and domega2dx -- the angular and
+# energy-loss variances PER UNIT THICKNESS -- which drop straight into the per-step noise terms.
+#
+# OFF by default: without it genfit is byte-for-byte what it was. Enable with
+#   cmake -DGENFIT_USE_CATIMA=ON -DCATIMA_INCLUDE_DIR=... -DCATIMA_LIBRARY=...
+OPTION(GENFIT_USE_CATIMA "Use CATIMA for multiple scattering and straggling" OFF)
+IF(GENFIT_USE_CATIMA)
+	IF(NOT DEFINED CATIMA_INCLUDE_DIR OR NOT DEFINED CATIMA_LIBRARY)
+		MESSAGE(FATAL_ERROR "GENFIT_USE_CATIMA=ON requires -DCATIMA_INCLUDE_DIR and -DCATIMA_LIBRARY")
+	ENDIF()
+	MESSAGE(STATUS "GenFit: CATIMA backend ENABLED (${CATIMA_LIBRARY})")
+	ADD_DEFINITIONS(-DGENFIT_HAS_CATIMA)
+	SET(GF_INC_DIRS ${GF_INC_DIRS} ${CATIMA_INCLUDE_DIR})
+	INCLUDE_DIRECTORIES(${CATIMA_INCLUDE_DIR})
+ENDIF()
+
 # Set GENFIT include directories
 SET(GF_INC_DIRS
 		./core/include/
@@ -305,6 +325,10 @@ if(DEFINED RAVE)
 else()
 	TARGET_LINK_LIBRARIES(${PROJECT_NAME} ${ROOT_LIBS})
 endif()
+
+IF(GENFIT_USE_CATIMA)
+	TARGET_LINK_LIBRARIES(${PROJECT_NAME} ${CATIMA_LIBRARY})
+ENDIF()
 
 INCLUDE(CTest)
 

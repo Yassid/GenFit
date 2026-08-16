@@ -18,6 +18,16 @@
 */
 
 #include "MaterialEffects.h"
+
+#ifdef GENFIT_HAS_CATIMA
+// MUST be at file scope: including this inside namespace genfit drags <complex>/<map>
+// in with it and every std name resolves as genfit::std::...
+#include "catima/catima.h"
+#include "catima/calculations.h" // radiation_length
+#include "catima/nucdata.h"      // element_atomic_weight
+#include <map>
+#include <tuple>
+#endif
 #include "Exception.h"
 #include "IO.h"
 
@@ -484,6 +494,85 @@ double MaterialEffects::momentumLoss(double stepSign, double mom, bool linear)
 }
 
 
+
+#ifdef GENFIT_HAS_CATIMA
+namespace {
+// Building a catima::Material per RK step would dominate the runtime, so they are cached by
+// (Z, A, density) rounded to a key. The AT-TPC has ONE gas volume, so in practice this holds a
+// single entry and every lookup hits it.
+catima::Material &catimaMaterialFor(double z, double a, double density)
+{
+   static std::map<std::tuple<long, long, long>, catima::Material> cache;
+   auto key = std::make_tuple(std::lround(z * 1e3), std::lround(a * 1e3), std::lround(density * 1e9));
+   auto it = cache.find(key);
+   if (it != cache.end())
+      return it->second;
+   catima::Material m;
+   m.add_element(a, z, 1);
+   m.density(density);
+   m.thickness(1.0); // irrelevant: only the per-unit-thickness differentials are used
+   return cache.emplace(key, std::move(m)).first->second;
+}
+
+// CATIMA's radiation_length(z, m) returns a HARDCODED PDG table value for its ~24 tabulated
+// elements and IGNORES the mass it is handed; only the Tsai fallback for untabulated Z uses m.
+// X0 in mass units scales as A at fixed Z, so for an isotopically non-natural gas the table
+// value is simply wrong: D2 is given hydrogen's 63.04 g/cm2 instead of 63.04*2.014/1.008 =
+// 125.96, which overestimates the MSC variance by exactly 2.00 (measured 1.9981, flat from
+// 0.5 to 30 MeV). 3He would be given 4He's 94.32 against a true 71.06, i.e. the same error the
+// other way. da2dx is the ONLY thing affected -- domega2dx runs off the range-straggling spline
+// built from dE/dx, which uses the real A.
+//
+// Which branch CATIMA took is discovered by probing whether the answer depends on the mass at
+// all, rather than by copying its element list here: that keeps this correct if the table ever
+// grows. The equality is exact by construction -- the table path returns the same literal with
+// no arithmetic done to it, and the Tsai path is strictly linear in m, so 2*m always differs.
+double catimaX0IsotopeCorrection(double matZ, double matA)
+{
+   const int z = static_cast<int>(std::lround(matZ));
+   const double natA = catima::element_atomic_weight(z);
+   if (natA <= 0.0 || matA <= 0.0)
+      return 1.0;
+   if (catima::radiation_length(z, matA) != catima::radiation_length(z, 2.0 * matA))
+      return 1.0; // Tsai fallback: already scaled by the mass we passed, nothing to correct
+   return natA / matA;
+}
+} // namespace
+
+// energy is the TOTAL energy in GeV, matching genfit's internal convention.
+double MaterialEffects::catimaDa2dx(double energy) const
+{
+   if (matZ_ < 1e-6 || matA_ < 1e-6 || matDensity_ <= 0.0 || mass_ <= 0.0)
+      return -1.0;
+   const double A = mass_ / 0.9314941; // GeV -> u, the projectile mass number
+   const double Ekin_MeV = 1e3 * (energy - mass_);
+   if (!(Ekin_MeV > 0) || A <= 0)
+      return -1.0;
+   catima::Projectile proj{A, std::fabs(charge_)};
+   proj.T = Ekin_MeV / A; // CATIMA wants MeV/u
+   // matZ_/matA_ are TGeo's EFFECTIVE Z/A, so for a gas mixture this rounds to the nearest
+   // element -- the same single-element approximation catimaMaterialFor already makes.
+   return catima::da2dx(proj, catimaMaterialFor(matZ_, matA_, matDensity_)) *
+          catimaX0IsotopeCorrection(matZ_, matA_);
+}
+
+double MaterialEffects::catimaDomega2dx(double energy) const
+{
+   if (matZ_ < 1e-6 || matA_ < 1e-6 || matDensity_ <= 0.0 || mass_ <= 0.0)
+      return -1.0;
+   const double A = mass_ / 0.9314941;
+   const double Ekin_MeV = 1e3 * (energy - mass_);
+   if (!(Ekin_MeV > 0) || A <= 0)
+      return -1.0;
+   catima::Projectile proj{A, std::fabs(charge_)};
+   proj.T = Ekin_MeV / A;
+   return catima::domega2dx(proj, catimaMaterialFor(matZ_, matA_, matDensity_));
+}
+#else
+double MaterialEffects::catimaDa2dx(double) const { return -1.0; }
+double MaterialEffects::catimaDomega2dx(double) const { return -1.0; }
+#endif
+
 double MaterialEffects::dEdx(double Energy) {
 
   double mom(0), gammaSquare(0), gamma(0), betaSquare(0);
@@ -595,6 +684,22 @@ void MaterialEffects::noiseBetheBloch(M7x7& noise, double mom, double betaSquare
 
   // ENERGY LOSS FLUCTUATIONS; calculate sigma^2(E);
   double sigma2E ( 0. );
+
+  // CATIMA backend: domega2dx is the energy-loss variance per unit thickness in MeV^2/(g/cm2),
+  // so the variance over this step is domega2dx * (step_cm * density), converted eV^2 (1e12)
+  // to match the units the block below produces. Returns early because the Bohr/Urban terms it
+  // replaces are the whole of that block.
+  if (useCatimaStraggling_) {
+    const double energy = sqrt(mom * mom + mass_ * mass_); // GeV, total
+    const double dom2dx = catimaDomega2dx(energy);         // MeV^2/(g/cm2)
+    if (dom2dx > 0.0) {
+      sigma2E = dom2dx * fabs(stepSize_) * matDensity_ * 1.E12; // MeV^2 -> eV^2
+      sigma2E *= 1.E-18;                                        // eV^2 -> GeV^2, as below
+      noise[6 * 7 + 6] += charge_ * charge_ / betaSquare / pow(mom, 4) * sigma2E;
+      return;
+    }
+  }
+
   double zeta  ( 153.4E3 * charge_ * charge_ / betaSquare * matZ_ / matA_ * matDensity_ * fabs(stepSize_) ); // eV
   double Emax  ( 2.E9 * me_ * betaSquare * gammaSquare / (1. + 2.*gamma * me_ / mass_ + (me_ / mass_) * (me_ / mass_)) ); // eV
   double kappa ( zeta / Emax );
@@ -658,7 +763,25 @@ void MaterialEffects::noiseCoulomb(M7x7& noise,
   assert(mscModelCode_ == 0 || mscModelCode_ == 1);
   const double step = fabs(stepSize_);
   const double step2 = step * step;
-  if (mscModelCode_ == 0) {// PANDA report PV/01-07 eq(43); linear in step length
+
+  // CATIMA backend. Both genfit models below are parameterisations tuned on relativistic light
+  // particles; a 1 MeV triton is beta*gamma ~ 0.027 and sits far outside them. catima::da2dx is
+  // the angular variance PER UNIT THICKNESS, so the variance over this step is simply
+  // da2dx * (step_cm * density), i.e. the same linear-in-thickness form genfit already assumes.
+  // Falls through to the original model if CATIMA cannot supply a value.
+  bool catimaMscUsed = false;
+  if (useCatimaMSC_) {
+    const double energy = sqrt(momSquare + mass_ * mass_);  // GeV, total
+    const double da2dx = catimaDa2dx(energy);               // rad^2/(g/cm2)
+    if (da2dx > 0.0) {
+      sigma2 = da2dx * step * matDensity_;                  // g/cm2 thickness
+      catimaMscUsed = true;
+    }
+  }
+
+  if (catimaMscUsed) {
+    // sigma2 already set
+  } else if (mscModelCode_ == 0) {// PANDA report PV/01-07 eq(43); linear in step length
     sigma2 = 225.E-6 * charge_ * charge_ / (betaSquare * momSquare) * step / radiationLength_ * matZ_ / (matZ_ + 1) * log(159.*pow(matZ_, -1. / 3.)) / log(287.*pow(matZ_, -0.5)); // sigma^2 = 225E-6*z^2/mom^2 * XX0/beta_^2 * Z/(Z+1) * ln(159*Z^(-1/3))/ln(287*Z^(-1/2)
 
   } else if (mscModelCode_ == 1) { //Highland not linear in step length formula taken from PDG book 2011 edition

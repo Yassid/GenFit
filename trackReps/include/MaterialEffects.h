@@ -128,7 +128,27 @@ public:
 
   void setGasMediumDensity(double density);
 
+  //! Use CATIMA for multiple scattering (da2dx) instead of the Highland/PANDA parameterisation.
+  //! Both genfit MSC models are fits aimed at relativistic light particles; for a slow heavy ion
+  //! (a 1 MeV triton is beta*gamma ~ 0.027) they are outside their validity. CATIMA supplies the
+  //! angular variance per unit thickness directly. No effect unless built with GENFIT_HAS_CATIMA.
+  void setUseCatimaMSC(bool use) { useCatimaMSC_ = use; }
+  bool getUseCatimaMSC() const { return useCatimaMSC_; }
+
+  //! Use CATIMA for energy-loss straggling (domega2dx) instead of the Bohr/Urban terms.
+  void setUseCatimaStraggling(bool use) { useCatimaStraggling_ = use; }
+  bool getUseCatimaStraggling() const { return useCatimaStraggling_; }
+
 private:
+  //! Angular variance per unit thickness [rad^2/(g/cm2)] from CATIMA for the CURRENT
+  //! material/particle/energy, or a negative value if unavailable. energy is TOTAL energy in GeV.
+  double catimaDa2dx(double energy) const;
+  //! Energy-loss variance per unit thickness [MeV^2/(g/cm2)] from CATIMA. <0 if unavailable.
+  double catimaDomega2dx(double energy) const;
+
+  bool useCatimaMSC_{false};
+  bool useCatimaStraggling_{false};
+
 
   //! sets charge_, mass_
   void getParticleParameters();
