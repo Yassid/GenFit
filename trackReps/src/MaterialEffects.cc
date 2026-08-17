@@ -568,9 +568,32 @@ double MaterialEffects::catimaDomega2dx(double energy) const
    proj.T = Ekin_MeV / A;
    return catima::domega2dx(proj, catimaMaterialFor(matZ_, matA_, matDensity_));
 }
+
+double MaterialEffects::catimaDEdx(double energy) const
+{
+   if (matZ_ < 1e-6 || matA_ < 1e-6 || matDensity_ <= 0.0 || mass_ <= 0.0)
+      return -1.0;
+   const double A = mass_ / 0.9314941; // GeV -> u, the projectile mass number
+   const double Ekin_MeV = 1e3 * (energy - mass_);
+   if (!(Ekin_MeV > 0) || A <= 0)
+      return -1.0;
+   catima::Projectile proj{A, std::fabs(charge_)};
+   proj.T = Ekin_MeV / A; // CATIMA wants MeV/u
+   catima::Material &mat = catimaMaterialFor(matZ_, matA_, matDensity_);
+   // catima::dedx is ELECTRONIC stopping in MeV/(g/cm2); dedx_n is the NUCLEAR term, which is
+   // negligible at high energy but not in the slow-ion region this call exists to serve. The
+   // ASCII tables stored the sum, so summing here keeps the two paths comparable.
+   const double dedxMassic = catima::dedx(proj, mat) + catima::dedx_n(proj, mat);
+   if (!std::isfinite(dedxMassic) || dedxMassic <= 0.0)
+      return -1.0;
+   // MeV/(g/cm2) * g/cm3 -> MeV/cm, using the density of the material the STEP is in rather
+   // than the single global gasMediumDensity_ the tabulated path is stuck with.
+   return dedxMassic * matDensity_;
+}
 #else
 double MaterialEffects::catimaDa2dx(double) const { return -1.0; }
 double MaterialEffects::catimaDomega2dx(double) const { return -1.0; }
+double MaterialEffects::catimaDEdx(double) const { return -1.0; }
 #endif
 
 double MaterialEffects::dEdx(double Energy) {
@@ -605,7 +628,25 @@ double MaterialEffects::dEdx(double Energy) {
 
   } else { // Param+Bethe-Bloch
 
-    if (betaSquare * gammaSquare < betaGammaMin * betaGammaMin) {
+    const bool slow = betaSquare * gammaSquare < betaGammaMin * betaGammaMin;
+
+    // CATIMA backend for dE/dx. It replaces the tabulated curve in the slow branch, and -- only
+    // when explicitly asked -- Bethe-Bloch as well. Unlike dEdxParam it uses the density of the
+    // material this step is actually in, so it needs neither a per-species table nor the single
+    // global gasMediumDensity_. Falls through to the original path whenever CATIMA cannot supply
+    // a value, so a missing material or a bad energy degrades rather than zeroing the loss.
+    bool catimaELossUsed = false;
+    if (useCatimaELoss_ && (slow || catimaELossFullRange_)) {
+      const double dedx = catimaDEdx(Energy); // MeV/cm
+      if (dedx > 0.0) {
+        result += dedx * 1E-3; // GeV/cm
+        catimaELossUsed = true;
+      }
+    }
+
+    if (catimaELossUsed) {
+      // already added
+    } else if (slow) {
 
       // std::cout<<"MaterialEffects::dEdxBetheBloch ==> beta*gamma < 0.05,
       // Bethe-Bloch implementation not valid anymore!"<<"\n";

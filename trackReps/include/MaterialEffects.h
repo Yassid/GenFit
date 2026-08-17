@@ -139,15 +139,52 @@ public:
   void setUseCatimaStraggling(bool use) { useCatimaStraggling_ = use; }
   bool getUseCatimaStraggling() const { return useCatimaStraggling_; }
 
+  //! Use CATIMA for dE/dx itself, replacing the tabulated curve loaded by setEnergyLossFile().
+  //!
+  //! WHAT THIS REPLACES. Below beta*gamma = 0.05 genfit evaluates a pre-generated ASCII curve
+  //! (dEdxParam) and multiplies it by ONE GLOBAL gasMediumDensity_, ignoring the material the
+  //! step is actually in -- while Bethe-Bloch, used above that threshold, takes matZ_/matA_/
+  //! matDensity_ from the step. The two branches therefore disagree about what material they are
+  //! traversing, and the table has to be regenerated per species, per gas and per pressure.
+  //! CATIMA is asked for the same quantity using the per-step material, so the density hack, the
+  //! regeneration and the file plumbing all go away.
+  //!
+  //! fullRange = false (default) is the CONSERVATIVE choice: CATIMA replaces the table only in
+  //! the branch the table served (beta*gamma < 0.05), leaving Bethe-Bloch untouched above it, so
+  //! any A/B differs ONLY where the table used to be consulted. fullRange = true also replaces
+  //! Bethe-Bloch, which removes the discontinuity at the handover entirely; genfit's Bethe-Bloch
+  //! tracks CATIMA to 0.2-2% from 1 to 40 MeV, so this is a small change, but it is a change
+  //! everywhere rather than in one branch -- validate it separately.
+  //!
+  //! Includes NUCLEAR stopping (dedx_n) as well as electronic, matching what the ASCII tables
+  //! stored (dEdx_elec + dEdx_nucl); omitting it would under-stop the slowest steps, which is
+  //! exactly the region this branch exists for.
+  //!
+  //! No effect unless built with GENFIT_HAS_CATIMA; falls back to the existing path per step if
+  //! CATIMA cannot supply a value.
+  void setUseCatimaEnergyLoss(bool use, bool fullRange = false)
+  {
+    useCatimaELoss_ = use;
+    catimaELossFullRange_ = fullRange;
+  }
+  bool getUseCatimaEnergyLoss() const { return useCatimaELoss_; }
+  bool getCatimaEnergyLossFullRange() const { return catimaELossFullRange_; }
+
 private:
   //! Angular variance per unit thickness [rad^2/(g/cm2)] from CATIMA for the CURRENT
   //! material/particle/energy, or a negative value if unavailable. energy is TOTAL energy in GeV.
   double catimaDa2dx(double energy) const;
   //! Energy-loss variance per unit thickness [MeV^2/(g/cm2)] from CATIMA. <0 if unavailable.
   double catimaDomega2dx(double energy) const;
+  //! Stopping power [MeV/cm] from CATIMA for the CURRENT material/particle, electronic plus
+  //! nuclear, or a negative value if unavailable. energy is TOTAL energy in GeV.
+  //! Note the unit: MeV/cm, matching dEdxParam(), NOT the GeV/cm that dEdxBetheBloch() returns.
+  double catimaDEdx(double energy) const;
 
   bool useCatimaMSC_{false};
   bool useCatimaStraggling_{false};
+  bool useCatimaELoss_{false};
+  bool catimaELossFullRange_{false};
 
 
   //! sets charge_, mass_
